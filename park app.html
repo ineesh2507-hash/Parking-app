@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Can I park here?</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#1D5FD1">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+:root{--bg:#EEF2F6;--panel:#fff;--ink:#17202B;--mute:#5A6776;--line:#D5DCE4;--blue:#1D5FD1;--ok:#1E9E5A;--limit:#E8A317;--no:#D63B3B;--unk:#6B7683;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#10161D;--panel:#1A222C;--ink:#EAF0F6;--mute:#9AA7B6;--line:#2C3743;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;padding-top:env(safe-area-inset-top,0px)}
+#map{flex:1;min-height:38vh;background:var(--line)}
+#sheet{background:var(--panel);border-top:1px solid var(--line);padding:14px 14px calc(14px + env(safe-area-inset-bottom,0px));max-height:58vh;overflow-y:auto}
+#sample{background:rgba(214,59,59,.13);color:var(--no);border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:14px}
+#verdict{display:flex;gap:12px;align-items:center}
+#badge{flex:none;width:46px;height:46px;border-radius:10px;display:grid;place-items:center;color:#fff;font-weight:700;font-size:22px;background:var(--unk)}
+[data-s=ok]{background:var(--ok)!important}[data-s=limit]{background:var(--limit)!important}[data-s=no]{background:var(--no)!important}
+#title{font-weight:700;font-size:20px;margin:0}
+#detail,#flash{color:var(--mute);margin:8px 0;font-size:15px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+button,select,.btn{font:inherit;min-height:44px;padding:10px 14px;border-radius:999px;border:1px solid var(--blue);background:transparent;color:var(--blue);cursor:pointer}
+#check{background:var(--blue);color:#fff}
+button:disabled{opacity:.6;cursor:default}
+select{border-color:var(--line);color:var(--ink);background:var(--panel)}
+button:focus-visible,select:focus-visible,.btn:focus-within{outline:2px solid var(--blue);outline-offset:2px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+ul{list-style:none;padding:0;margin:10px 0 0}
+li{display:flex;gap:10px;align-items:center;padding:6px 0;border-top:1px solid var(--line);font-size:14px}
+li img{width:44px;height:44px;object-fit:cover;border-radius:6px}
+small{color:var(--mute)}
+</style>
+</head>
+<body>
+<div id="map" role="application" aria-label="Map"></div>
+<section id="sheet">
+  <div id="sample" hidden></div>
+  <div id="result" aria-live="polite">
+    <div id="verdict"><div id="badge">?</div><p id="title">Can I park here?</p></div>
+    <p id="detail">Tap “Check my spot” to use your location, or tap a coloured curb on the map.</p>
+  </div>
+  <p id="flash" role="status"></p>
+  <div class="row"><button id="check">Check my spot</button></div>
+  <div class="row">
+    <select id="rtype" aria-label="Report type">
+      <option>Blocked driveway or entrance</option>
+      <option>New no-parking sign</option>
+      <option>Free spot</option>
+    </select>
+    <label class="btn">Report with photo<input class="sr" id="photo" type="file" accept="image/*" capture="environment"></label>
+    <button id="noPhoto">Report</button>
+  </div>
+  <ul id="reports"></ul>
+  <small>Guidance only. Always follow the signs posted on the street.</small>
+</section>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script src="rules.js"></script>
+<script>
+"use strict";
+const COLORS = { ok: "#1E9E5A", limit: "#E8A317", no: "#D63B3B" };
+const TEXT = { ok: ["✓", "You can park here"], limit: ["2h", "Allowed, with a time limit"], no: ["✕", "Don’t park here"] };
+const $ = id => document.getElementById(id);
+let map = null, lines = [], dot = null, ring = null, busy = false;
+const hhmm = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function flash(t) { $("flash").textContent = t || ""; }
+function setVerdict(state, badge, title, detail) {
+  $("badge").dataset.s = state; $("badge").textContent = badge;
+  $("title").textContent = title; $("detail").textContent = detail;
+}
+function showRule(r, extra) {
+  const st = status(r);
+  const after = st === "ok" && r.type !== "ok" ? " It’s outside those hours right now." : "";
+  setVerdict(st, TEXT[st][0], TEXT[st][1], r.name + ": " + r.note + "." + after + " " + (extra || "") + "Checked at " + hhmm() + ".");
+}
+
+// ---- Location ----
+function getPos() {
+  if (!navigator.geolocation || !window.isSecureContext) return Promise.reject(new Error("Location needs a secure (https) page and a device with GPS."));
+  const one = o => new Promise((res, rej) => navigator.geolocation.getCurrentPosition(res, rej, o));
+  return one({ enableHighAccuracy: true, timeout: 10000, maximumAge: 0 })
+    .catch(e => { if (e.code === 2 || e.code === 3) return one({ enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }); throw e; })
+    .catch(e => { throw new Error(e.code === 1 ? "Location permission was denied. Allow it in your browser settings." :
+      e.code === 3 ? "Finding your location took too long. Try again with a clear view of the sky." : "Couldn’t get your location."); });
+}
+function showResult(pos) {
+  const pt = [pos.coords.latitude, pos.coords.longitude], acc = pos.coords.accuracy, list = findNearby(pt, acc);
+  if (!list.length) { setVerdict("", "?", "No rules found here", "We have no parking rules for this spot yet. Check the posted signs. Checked at " + hhmm() + "."); return; }
+  const best = list[0].r, sb = status(best);
+  const others = list.slice(1).filter(x => status(x.r) !== sb).map(x => x.r.name + " (" + TEXT[status(x.r)][1].toLowerCase() + ")");
+  let extra = "";
+  if (others.length) extra += "Rules differ nearby and GPS can’t tell which side of the street you’re on: " + others.join("; ") + ". ";
+  if (acc > 40) extra += "GPS is only accurate to about " + Math.round(acc) + " m. ";
+  const near = nearReports(pt);
+  if (near.length) extra += "Recent reports nearby: " + near.join(", ") + ". ";
+  showRule(best, extra);
+}
+
+// ---- Reports (kept on this device only; see README for the shared version) ----
+const RK = "pc_reports_v1";
+function loadReports() {
+  try { return JSON.parse(localStorage.getItem(RK) || "[]").filter(x => x && typeof x.lat === "number" && typeof x.lng === "number" && Date.now() - x.t < 864e5); }
+  catch (e) { return []; }
+}
+function saveReports(a) {
+  a = a.slice(-15);
+  try { localStorage.setItem(RK, JSON.stringify(a)); return true; }
+  catch (e) { a.forEach(x => { delete x.img; }); try { localStorage.setItem(RK, JSON.stringify(a)); return true; } catch (e2) { return false; } }
+}
+function nearReports(pt) { return loadReports().filter(r => Math.hypot(...xy(pt, [r.lat, r.lng])) < 40).map(r => r.type); }
+async function shrink(file) {
+  if (!file || !file.type.startsWith("image/")) return null;
+  let bmp;
+  try { bmp = await createImageBitmap(file, { imageOrientation: "from-image" }); } catch (e) { bmp = await createImageBitmap(file); }
+  const s = Math.min(1, 480 / Math.max(bmp.width, bmp.height)), c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  if (bmp.close) bmp.close();
+  return c.toDataURL("image/jpeg", 0.6);
+}
+async function addReport(file) {
+  if (busy) return; busy = true;
+  try {
+    const pos = await getPos();
+    const img = file ? await shrink(file).catch(() => null) : null;
+    const a = loadReports();
+    a.push({ t: Date.now(), lat: pos.coords.latitude, lng: pos.coords.longitude, type: $("rtype").value, img });
+    if (!saveReports(a)) throw new Error("Couldn’t save the report. Private browsing can block storage.");
+    renderReports();
+    flash(file && !img ? "Report saved, but the photo couldn’t be processed." : "Report saved on this device for 24 hours.");
+  } catch (e) { flash(e.message); } finally { busy = false; }
+}
+function renderReports() {
+  const ul = $("reports"); ul.textContent = "";
+  loadReports().reverse().forEach(r => {
+    const li = document.createElement("li");
+    if (typeof r.img === "string" && r.img.startsWith("data:image/jpeg")) { const im = document.createElement("img"); im.src = r.img; im.alt = "Report photo"; li.appendChild(im); }
+    const t = document.createElement("span");
+    t.textContent = r.type + " · " + new Date(r.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    li.appendChild(t); ul.appendChild(li);
+  });
+}
+
+// ---- Map (Leaflet + OpenStreetMap: free, no key, no card) ----
+function initMap() {
+  if (typeof L === "undefined") { flash("The map couldn’t load. Checking your spot still works."); return; }
+  map = L.map("map").setView([CENTER.lat, CENTER.lng], 18);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap contributors" }).addTo(map);
+  lines = RULES.map((r, i) => {
+    const l = L.polyline(r.p, { weight: 9, opacity: .9, color: COLORS[status(r)] }).addTo(map);
+    l.on("click", () => showRule(RULES[i], "You tapped this curb on the map. "));
+    return l;
+  });
+  setInterval(() => lines.forEach((l, i) => l.setStyle({ color: COLORS[status(RULES[i])] })), 60000);
+}
+function showYou(pos) {
+  if (!map) return;
+  const c = [pos.coords.latitude, pos.coords.longitude];
+  if (!ring) {
+    ring = L.circle(c, { radius: pos.coords.accuracy, stroke: false, fillColor: "#1D5FD1", fillOpacity: .15, interactive: false }).addTo(map);
+    dot = L.circleMarker(c, { radius: 7, color: "#fff", weight: 2, fillColor: "#1D5FD1", fillOpacity: 1, interactive: false }).addTo(map);
+  } else { ring.setLatLng(c); ring.setRadius(pos.coords.accuracy); dot.setLatLng(c); }
+  map.setView(c, 19);
+}
+
+// ---- Start ----
+$("check").onclick = async () => {
+  if (busy) return; busy = true; $("check").disabled = true; flash("Finding you…");
+  try { const pos = await getPos(); flash(""); showResult(pos); showYou(pos); }
+  catch (e) { flash(e.message); } finally { busy = false; $("check").disabled = false; }
+};
+$("photo").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) addReport(f); };
+$("noPhoto").onclick = () => addReport(null);
+if (RULES_INFO.sample) { $("sample").hidden = false; $("sample").textContent = "Demo rules, not official. Don’t rely on them for real parking yet."; }
+const bad = validateRules(RULES);
+if (bad.length) flash("Problem in rule data, entries: " + bad.join(", "));
+renderReports(); initMap();
+if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+</script>
+</body>
+</html>
